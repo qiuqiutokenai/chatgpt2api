@@ -195,6 +195,58 @@ curl http://localhost:3000/v1/images/generations \
 
 实际可用模型以上游账号和 `/v1/models` 返回值为准。
 
+### 图片尺寸不足时自动放大
+
+控制台打开「图片尺寸不足时自动放大」后，生成或编辑结果小于请求的 `size` 时会自动放大。单次请求可以用 `image_upscale` 决定是否参与：
+
+| `image_upscale` | 系统设置已打开 | 结果 |
+| --- | --- | --- |
+| 不传或 `true` | 是 | 尺寸不足时放大 |
+| `false` | 是 | 本次不放大 |
+| 任意值 | 否 | 不放大 |
+
+该字段作用于 `/v1/images/generations`、`/v1/images/edits`，以及带图片工具的 `/v1/responses`。图片任务会保留这个选择，超时后续轮询仍按原请求处理。聊天生图会读取该字段，但这条入口没有请求尺寸，因此不会因此放大图片。显式传入的值会写入调用日志的请求元数据。JSON 布尔值和 `true` / `false` 文本都可以。
+
+New API 可在渠道「参数覆盖」中自动加入该字段。此渠道不要开启请求体透传，透传会跳过参数覆盖。`value` 使用 JSON 布尔值。
+
+不参与放大：
+
+```json
+{
+  "operations": [
+    {
+      "mode": "set",
+      "path": "image_upscale",
+      "value": false
+    }
+  ]
+}
+```
+
+只对部分模型关闭时，用原始模型名做条件。转换后的请求体里 `model` 可能已被映射，条件应读取 `original_model`：
+
+```json
+{
+  "operations": [
+    {
+      "mode": "set",
+      "path": "image_upscale",
+      "value": false,
+      "conditions": [
+        {
+          "path": "original_model",
+          "mode": "contains",
+          "value": "gpt-image"
+        }
+      ],
+      "logic": "AND"
+    }
+  ]
+}
+```
+
+需要参与时把 `value` 改为 `true`，或不写该字段并保持系统设置打开。旧式顶层字段 `{"image_upscale": false}` 会先于 `operations` 生效。
+
 ## 关键配置
 
 | 配置                             | 默认值       | 用途                                                                                     |

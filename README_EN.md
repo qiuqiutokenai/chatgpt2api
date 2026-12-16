@@ -180,6 +180,58 @@ curl http://localhost:3000/v1/images/generations \
 
 Available models depend on the upstream accounts and the current `/v1/models` response.
 
+### Automatic upscale when the image is smaller than requested
+
+When “upscale when the image is smaller than requested” is enabled in the console, a generation or edit smaller than the requested `size` is enlarged. A single request can set `image_upscale`:
+
+| `image_upscale` | System setting enabled | Result |
+| --- | --- | --- |
+| Omitted or `true` | Yes | Upscale when the image is smaller |
+| `false` | Yes | Leave this request unchanged |
+| Any value | No | Do not upscale |
+
+The field applies to `/v1/images/generations`, `/v1/images/edits`, and `/v1/responses` requests that use the image tool. Image tasks keep the choice, including poll recovery after a timeout. Chat image requests accept the field, but that entry has no requested size, so it does not enlarge the image. An explicit value is stored in the call record request metadata. JSON booleans and the text values `true` / `false` are accepted.
+
+New API can inject the field through a channel parameter override. Leave request-body pass-through disabled on that channel, because pass-through skips the override. `value` must be a JSON boolean.
+
+Skip upscale for the channel:
+
+```json
+{
+  "operations": [
+    {
+      "mode": "set",
+      "path": "image_upscale",
+      "value": false
+    }
+  ]
+}
+```
+
+To limit the rule to some models, match the original model name. The converted body may already contain a mapped `model`, so the condition should read `original_model`:
+
+```json
+{
+  "operations": [
+    {
+      "mode": "set",
+      "path": "image_upscale",
+      "value": false,
+      "conditions": [
+        {
+          "path": "original_model",
+          "mode": "contains",
+          "value": "gpt-image"
+        }
+      ],
+      "logic": "AND"
+    }
+  ]
+}
+```
+
+Set `value` to `true` when the channel should participate, or omit the field and leave the system setting enabled. A legacy top-level field such as `{"image_upscale": false}` is applied before `operations`.
+
 ## Configuration
 
 | Setting | Default | Purpose |

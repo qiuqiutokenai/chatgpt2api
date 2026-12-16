@@ -17,6 +17,7 @@ from services.protocol.conversation import (
     count_message_text_tokens,
     count_text_tokens,
     encode_images,
+    image_upscale_from_body,
     normalize_messages,
     stream_image_outputs_with_pool,
     stream_text_deltas,
@@ -179,7 +180,9 @@ def chat_messages_from_body(body: dict[str, Any]) -> list[dict[str, Any]]:
     raise HTTPException(status_code=400, detail={"error": "messages or prompt is required"})
 
 
-def chat_image_args(body: dict[str, Any]) -> tuple[str, str, int, list[tuple[bytes, str, str]], str | None, object, object, object]:
+def chat_image_args(
+    body: dict[str, Any],
+) -> tuple[str, str, int, list[tuple[bytes, str, str]], str | None, object, object, object, bool | None]:
     model = str(body.get("model") or "gpt-image-2").strip() or "gpt-image-2"
     prompt = extract_chat_prompt(body)
     if not prompt:
@@ -198,7 +201,17 @@ def chat_image_args(body: dict[str, Any]) -> tuple[str, str, int, list[tuple[byt
         stream=bool(body.get("stream")),
         has_references=bool(images),
     )
-    return model, prompt, parse_image_count(body.get("n")), images, base_url, output_format, frame_count, frame_duration_ms
+    return (
+        model,
+        prompt,
+        parse_image_count(body.get("n")),
+        images,
+        base_url,
+        output_format,
+        frame_count,
+        frame_duration_ms,
+        image_upscale_from_body(body),
+    )
 
 
 def text_chat_parts(body: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
@@ -258,11 +271,12 @@ def image_result_content(result: dict[str, Any]) -> str:
 
 
 def image_chat_response(body: dict[str, Any]) -> dict[str, Any]:
-    model, prompt, n, images, base_url, output_format, frame_count, frame_duration_ms = chat_image_args(body)
+    model, prompt, n, images, base_url, output_format, frame_count, frame_duration_ms, image_upscale = chat_image_args(body)
     result = collect_image_outputs(stream_image_outputs_with_pool(ConversationRequest(
         prompt=prompt,
         model=model,
         n=n,
+        image_upscale=image_upscale,
         response_format="b64_json",
         output_format=output_format,
         frame_count=frame_count,
@@ -292,11 +306,12 @@ def image_chat_response(body: dict[str, Any]) -> dict[str, Any]:
 
 
 def image_chat_events(body: dict[str, Any]) -> Iterator[dict[str, Any]]:
-    model, prompt, n, images, base_url, output_format, frame_count, frame_duration_ms = chat_image_args(body)
+    model, prompt, n, images, base_url, output_format, frame_count, frame_duration_ms, image_upscale = chat_image_args(body)
     image_outputs = stream_image_outputs_with_pool(ConversationRequest(
         prompt=prompt,
         model=model,
         n=n,
+        image_upscale=image_upscale,
         response_format="b64_json",
         output_format=output_format,
         frame_count=frame_count,

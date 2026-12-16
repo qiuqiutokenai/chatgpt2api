@@ -2,12 +2,13 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from api.image_inputs import parse_image_edit_request, read_image_sources
 from api.image_task_contract import ImageTaskPage, ImageTaskRow
 from api.support import require_identity, resolve_image_base_url
 from services.content_filter import check_request
+from services.image_upscale_service import parse_image_upscale_participation
 from services.image_task_service import ImageTaskQueueFullError, image_task_service
 from services.log_service import LoggedCall
 from services.protocol.conversation import MISSING_IMAGE_OPTION, validate_image_output_request
@@ -24,6 +25,15 @@ class ImageGenerationTaskRequest(BaseModel):
     output_format: str | None = None
     frame_count: object = None
     frame_duration_ms: object = None
+    image_upscale: bool | None = None
+
+    @field_validator("image_upscale", mode="before")
+    @classmethod
+    def _normalize_image_upscale(cls, value: object) -> bool | None:
+        try:
+            return parse_image_upscale_participation(value)
+        except ValueError as exc:
+            raise ValueError(str(exc)) from exc
 
 
 class ResumePollRequest(BaseModel):
@@ -91,6 +101,7 @@ def create_router() -> APIRouter:
                     if "frame_duration_ms" in body.model_fields_set
                     else MISSING_IMAGE_OPTION
                 ),
+                image_upscale=body.image_upscale,
                 base_url=resolve_image_base_url(request),
             )
         except ImageTaskQueueFullError as exc:
@@ -134,6 +145,7 @@ def create_router() -> APIRouter:
                 output_format=payload.get("output_format"),
                 frame_count=payload.get("frame_count", MISSING_IMAGE_OPTION),
                 frame_duration_ms=payload.get("frame_duration_ms", MISSING_IMAGE_OPTION),
+                image_upscale=payload.get("image_upscale") if isinstance(payload.get("image_upscale"), bool) else None,
                 base_url=resolve_image_base_url(request),
                 images=images,
                 masks=masks,

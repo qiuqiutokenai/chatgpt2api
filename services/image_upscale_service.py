@@ -71,7 +71,36 @@ def _sharp_lanczos3(image_data: bytes, target: tuple[int, int]) -> bytes:
     return completed.stdout
 
 
-def upscale_image_if_needed(image_data: bytes, requested_size: object) -> bytes:
+def parse_image_upscale_participation(value: object) -> bool | None:
+    """Resolve whether this request participates in automatic upscaling.
+
+    ``None`` means the request did not choose. The system setting then applies.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if not text:
+            return None
+        if text in {"true", "1", "yes", "on"}:
+            return True
+        if text in {"false", "0", "no", "off"}:
+            return False
+    raise ValueError("image_upscale must be a boolean")
+
+
+def upscale_image_if_needed(
+    image_data: bytes,
+    requested_size: object,
+    *,
+    participate: bool | None = None,
+) -> bytes:
+    if participate is False:
+        return image_data
     if not image_data or not config.image_upscale_enabled:
         return image_data
     # GIF output must remain byte-for-byte unchanged; Pillow/Sharp would

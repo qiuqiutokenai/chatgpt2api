@@ -15,6 +15,7 @@ from services.protocol.conversation import (
     count_message_text_tokens,
     count_text_tokens,
     encode_images,
+    image_upscale_from_body,
     normalize_messages,
     stream_image_outputs_with_pool,
     validate_image_output_request,
@@ -492,6 +493,9 @@ def response_events(body: dict[str, Any]) -> Iterator[dict[str, Any]]:
         model=model,
         size=tool.get("size"),
         quality=str(tool.get("quality") or "auto"),
+        image_upscale=image_upscale_from_body(
+            body if "image_upscale" in body else tool,
+        ),
         response_format="b64_json",
         output_format=str(output_format) if output_format is not None else None,
         frame_count=frame_count,

@@ -296,6 +296,7 @@ IMAGE_TRACE_REQUEST_KEYS = {
     "quality",
     "output_format",
     "response_format",
+    "image_upscale",
     "stream",
     "partial_images",
 }

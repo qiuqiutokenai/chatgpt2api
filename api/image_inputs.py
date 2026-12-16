@@ -17,6 +17,7 @@ from fastapi import HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 
+from services.image_upscale_service import parse_image_upscale_participation
 from utils.helper import parse_image_count
 
 ImageInput = tuple[bytes, str, str]
@@ -80,6 +81,11 @@ def _payload_from_fields(fields: dict[str, Any]) -> dict[str, Any]:
     for field in ("output_format", "frame_count", "frame_duration_ms"):
         if field in fields:
             payload[field] = fields[field]
+    if "image_upscale" in fields:
+        try:
+            payload["image_upscale"] = parse_image_upscale_participation(fields.get("image_upscale"))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
     if "client_task_id" in fields:
         payload["client_task_id"] = _clean(fields.get("client_task_id"))
     return payload
@@ -196,7 +202,8 @@ async def parse_image_edit_request(request: Request) -> tuple[dict[str, Any], li
     fields: dict[str, Any] = {}
     for key in (
         "client_task_id", "prompt", "model", "n", "size", "quality",
-        "response_format", "output_format", "frame_count", "frame_duration_ms", "stream",
+        "response_format", "output_format", "frame_count", "frame_duration_ms",
+        "image_upscale", "stream",
     ):
         value = form.get(key)
         if isinstance(value, str):

@@ -3,11 +3,12 @@ from __future__ import annotations
 from fastapi import APIRouter, Header, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from api.image_inputs import parse_image_edit_request, read_image_sources
 from api.support import require_identity, resolve_image_base_url
 from services.content_filter import check_request, request_shape, request_text
+from services.image_upscale_service import parse_image_upscale_participation
 from services.editable_file_task_service import (
     EditableFileTaskCleanupError,
     EditableFileTaskInvalidIdError,
@@ -39,8 +40,17 @@ class ImageGenerationRequest(BaseModel):
     output_format: str | None = None
     frame_count: object = None
     frame_duration_ms: object = None
+    image_upscale: bool | None = None
     history_disabled: bool = True
     stream: bool | None = None
+
+    @field_validator("image_upscale", mode="before")
+    @classmethod
+    def _normalize_image_upscale(cls, value: object) -> bool | None:
+        try:
+            return parse_image_upscale_participation(value)
+        except ValueError as exc:
+            raise ValueError(str(exc)) from exc
 
 
 class ChatCompletionRequest(BaseModel):

@@ -13,7 +13,7 @@ from concurrent.futures import (
     wait,
 )
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Iterable, Iterator
+from typing import Any, Callable, Iterable, Iterator, Mapping
 
 import tiktoken
 from curl_cffi.requests import exceptions as curl_exceptions
@@ -42,7 +42,7 @@ from services.image_failure import (
     terminal_assistant_text,
 )
 from services.image_storage_service import image_media_type, image_storage_service
-from services.image_upscale_service import upscale_image_if_needed
+from services.image_upscale_service import parse_image_upscale_participation, upscale_image_if_needed
 from services.openai_backend_api import OpenAIBackendAPI
 from services.proxy_service import ImageEgressDeadlineError, proxy_settings
 from services.realtime_monitor_service import realtime_monitor_service
@@ -115,6 +115,14 @@ def validate_image_output_request(
             status_code=400,
             detail={"error": "SVG output is supported only for image generations"},
         )
+
+
+def image_upscale_from_body(body: Mapping[str, Any]) -> bool | None:
+    """Read the per-request upscale choice. Invalid values are rejected."""
+    try:
+        return parse_image_upscale_participation(body.get("image_upscale"))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
 
 
 validate_gif_request = validate_image_output_request
@@ -611,6 +619,7 @@ def format_image_result(
     requested_size: str | None = None,
     deadline_monotonic: float | None = None,
     output_format: object = None,
+    image_upscale: bool | None = None,
 ) -> dict[str, Any]:
     data: list[dict[str, Any]] = []
     image_urls: list[str] = []
@@ -629,7 +638,11 @@ def format_image_result(
         elif normalized_output_format:
             image_bytes = convert_image_bytes(image_bytes, normalized_output_format)
         if normalized_output_format not in {"gif", "svg"}:
-            image_bytes = upscale_image_if_needed(image_bytes, requested_size)
+            image_bytes = upscale_image_if_needed(
+                image_bytes,
+                requested_size,
+                participate=image_upscale,
+            )
         mime_type = (
             "image/svg+xml"
             if normalized_output_format == "svg"
@@ -672,6 +685,7 @@ class ConversationRequest:
     n: int = 1
     size: str | None = None
     quality: str = "auto"
+    image_upscale: bool | None = None
     response_format: str = "b64_json"
     output_format: str | None = None
     frame_count: object = MISSING_IMAGE_OPTION
@@ -1862,6 +1876,7 @@ def _image_result_output_from_urls(
         requested_size=request.size,
         deadline_monotonic=request.deadline_monotonic or None,
         output_format=request.output_format,
+        image_upscale=request.image_upscale,
     )
     data = formatted["data"]
     if not data:
@@ -2254,6 +2269,7 @@ def stream_codex_image_outputs(
         requested_size=request.size,
         deadline_monotonic=request.deadline_monotonic or None,
         output_format=request.output_format,
+        image_upscale=request.image_upscale,
     )
     data = formatted["data"]
     if data:

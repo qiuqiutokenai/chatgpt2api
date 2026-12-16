@@ -391,6 +391,7 @@ class ImageTaskService:
         output_format: str | None = None,
         frame_count: object = MISSING_IMAGE_OPTION,
         frame_duration_ms: object = MISSING_IMAGE_OPTION,
+        image_upscale: bool | None = None,
         base_url: str = "",
     ) -> dict[str, Any]:
         payload = {
@@ -403,6 +404,8 @@ class ImageTaskService:
             "response_format": "url",
             "base_url": base_url,
         }
+        if isinstance(image_upscale, bool):
+            payload["image_upscale"] = image_upscale
         if frame_count is not MISSING_IMAGE_OPTION:
             payload["frame_count"] = frame_count
         if frame_duration_ms is not MISSING_IMAGE_OPTION:
@@ -422,6 +425,7 @@ class ImageTaskService:
         output_format: str | None = None,
         frame_count: object = MISSING_IMAGE_OPTION,
         frame_duration_ms: object = MISSING_IMAGE_OPTION,
+        image_upscale: bool | None = None,
         base_url: str = "",
         images: list[tuple[bytes, str, str]] | None = None,
         masks: list[tuple[bytes, str, str]] | None = None,
@@ -439,6 +443,8 @@ class ImageTaskService:
             "response_format": "url",
             "base_url": base_url,
         }
+        if isinstance(image_upscale, bool):
+            payload["image_upscale"] = image_upscale
         if frame_count is not MISSING_IMAGE_OPTION:
             payload["frame_count"] = frame_count
         if frame_duration_ms is not MISSING_IMAGE_OPTION:
@@ -530,6 +536,11 @@ class ImageTaskService:
                 "quality": _clean(payload.get("quality"), "auto"),
                 "output_format": _clean(payload.get("output_format")),
                 "base_url": _clean(payload.get("base_url")),
+                **(
+                    {"image_upscale": payload["image_upscale"]}
+                    if isinstance(payload.get("image_upscale"), bool)
+                    else {}
+                ),
                 "created_at": now,
                 "updated_at": now,
                 "created_ts": time.time(),
@@ -977,6 +988,11 @@ class ImageTaskService:
                 "size": _clean(item.get("size")),
                 "quality": _clean(item.get("quality"), "auto"),
                 "base_url": _clean(item.get("base_url")),
+                **(
+                    {"image_upscale": item["image_upscale"]}
+                    if isinstance(item.get("image_upscale"), bool)
+                    else {}
+                ),
                 "created_at": _clean(item.get("created_at"), _now_iso()),
                 "updated_at": _clean(item.get("updated_at"), _clean(item.get("created_at"), _now_iso())),
                 "created_ts": item.get("created_ts"),
@@ -1160,6 +1176,8 @@ class ImageTaskService:
                 quality = _clean(task.get("quality"), "auto") if task else "auto"
                 size = _clean(task.get("size")) if task else None
                 output_format = _clean(task.get("output_format")) if task else None
+                raw_upscale = task.get("image_upscale") if task else None
+                image_upscale = raw_upscale if isinstance(raw_upscale, bool) else None
             formatted = format_image_result(
                 image_items,
                 "",  # prompt 已不重要，结果已经拿到了
@@ -1168,6 +1186,7 @@ class ImageTaskService:
                 int(time.time()),
                 requested_size=size,
                 output_format=output_format,
+                image_upscale=image_upscale,
             )
             data = formatted["data"]
             self._update_task(
