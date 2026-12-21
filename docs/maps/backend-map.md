@@ -79,6 +79,7 @@ for verification and protocol evidence.
 | Domain | Owning Module | Stable Interface/output | Persistence |
 | --- | --- | --- | --- |
 | Upstream Accounts and User Keys | `AccountService`, `AuthService` | Account/auth projections and batch action results | Account Repository through `DatabaseStorageBackend` |
+| Image Account Runtime | `AccountService` | Shared slot leases, known quota window, and `image_inflight` projection | `ImageAccountRuntimeRepository` |
 | Settings and policy | `SettingsManagementService`, runtime configuration | Effective settings projection and mutation result | `SystemSettingsRepository` |
 | Proxy routing | `ProxyManagementService`, `ProxyService` | Proxy References, groups, tests, and runtime view | `ProxyConfigurationRepository` |
 | Call Records | `LoggedCall`, `CallRecordService` | Call summary/detail projections | `CallRecordRepository` |

@@ -29,6 +29,7 @@ requirements may move to `archive/` after links and this index are updated.
 
 ## Active requirements
 
+- [`0003-shared-stateless-image-runtime.md`](0003-shared-stateless-image-runtime.md) — shared image slots and quota windows across instances (`pending-verification`).
 - [`0002-account-memory-controls.md`](0002-account-memory-controls.md) — memory
   state filtering and single/batch controls (`pending-verification`).
 - [`0001-image-gif-output.md`](0001-image-gif-output.md) — GIF/SVG output and

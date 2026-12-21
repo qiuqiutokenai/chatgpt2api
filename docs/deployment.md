@@ -95,6 +95,19 @@ npm run dev
 SQLite 文件。图片文件及其相关索引仍按图片存储边界管理。完整边界见
 [`storage-architecture.md`](storage-architecture.md)。
 
+## 多实例
+
+多台 API 实例必须共用同一个 PostgreSQL `DATABASE_URL`。账号成员、单账号图片
+并发和已知额度窗口以该数据库为共享事实。公开图片接口继续返回 `b64_json`
+时，图片文件可以留在生成它的实例上。
+
+前面放置负载均衡即可把请求分到各实例。Studio 任务和本机图库仍是实例本地
+状态；如果控制台也走负载均衡，需要会话保持，或把控制台固定到一台实例。
+
+高并发时同时提高每台实例的 `CHATGPT2API_THREAD_TOKENS`，并按实例数核算
+PostgreSQL `max_connections` 与 `DATABASE_POOL_SIZE`。集群同时可跑的图片数
+仍受可用账号数和 `image_account_concurrency` 限制，不会因为多开实例而增加。
+
 ## 升级
 
 应用启动时会自动执行尚未应用的版本化 Schema 迁移。结构变更与迁移版本记录

@@ -94,6 +94,8 @@ def initialize_application_database(database_url: str) -> Engine:
                 text("SELECT pg_advisory_xact_lock(:lock_id)"),
                 {"lock_id": 721935180246},
             )
+        from services.storage import image_account_runtime_repository  # noqa: F401
+
         DatabaseBase.metadata.create_all(connection)
         run_application_migrations(connection)
     return engine

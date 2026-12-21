@@ -111,6 +111,7 @@ def create_app() -> FastAPI:
             except Exception as exc:
                 logger.error({"event": "dashboard_metrics_shutdown_sync_failed", "error": str(exc)})
             backup_service.stop()
+            await run_in_threadpool(account_service.shutdown_image_runtime)
     app = FastAPI(title="chatgpt2api", version=app_version, lifespan=lifespan)
     install_exception_handlers(app)
     app.add_middleware(

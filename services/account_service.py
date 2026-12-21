@@ -8,7 +8,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from threading import Condition, Lock, Thread
+from threading import Condition, Event, Lock, Thread
 from typing import Any, Callable
 from uuid import uuid4
 
@@ -23,6 +23,10 @@ from services.account_processing import (
     account_processing_batch,
     account_processing_slot,
     account_processing_worker_count,
+)
+from services.storage.image_account_runtime_repository import (
+    HEARTBEAT_INTERVAL_SECONDS,
+    ImageAccountRuntimeRepository,
 )
 from services.account_operation_events import (
     ACCOUNT_OPERATION_EVENT_LIMIT,
@@ -162,6 +166,17 @@ class AccountService:
         self._accounts = self._load_accounts()
         self._account_snapshot_checked_at = time.monotonic()
         self._image_inflight: dict[str, int] = {}
+        self._image_leases: dict[str, list[str]] = {}
+        self._runtime_states: dict[str, Any] = {}
+        self._runtime = ImageAccountRuntimeRepository(
+            getattr(storage_backend, "database_url", None)
+        )
+        self._runtime_instance_id = uuid4().hex
+        self._runtime_stop_event = Event()
+        self._runtime_thread: Thread | None = None
+        self._runtime_last_heartbeat_at = 0.0
+        self._seed_runtime_from_accounts(self._accounts)
+        self._refresh_runtime_cache()
         self._image_failure_refresh_lock = Lock()
         self._image_failure_refresh_active: set[str] = set()
         self._image_failure_refresh_active_scopes: dict[str, str] = {}
@@ -392,6 +407,144 @@ class AccountService:
         )
         return loaded, snapshot.revision, changed
 
+    def _management_id_of(self, account: dict | None, access_token: str = "") -> str:
+        if isinstance(account, dict):
+            management_id = str(account.get("management_id") or "").strip()
+            if management_id:
+                return management_id
+            access_token = str(account.get("access_token") or access_token or "").strip()
+        return self._normalize_management_id("", access_token) if access_token else ""
+
+    def _quota_seed_from_account(self, account: dict) -> dict[str, Any]:
+        unlimited = self._is_unlimited_image_quota_account(account)
+        unknown = bool(account.get("image_quota_unknown")) and not unlimited
+        remaining = None if unknown or unlimited else max(0, int(account.get("quota") or 0))
+        restore_at = str(account.get("restore_at") or "").strip() or None
+        return {
+            "quota_remaining": remaining,
+            "quota_unknown": unknown or unlimited,
+            "quota_unlimited": unlimited,
+            "restore_at": restore_at,
+        }
+
+    def _seed_runtime_from_accounts(self, accounts: dict[str, dict]) -> None:
+        for account in accounts.values():
+            management_id = self._management_id_of(account)
+            if not management_id:
+                continue
+            self._runtime.seed_quota(management_id, **self._quota_seed_from_account(account))
+
+    def _sync_runtime_quota_from_account(self, account: dict | None) -> None:
+        if not isinstance(account, dict):
+            return
+        management_id = self._management_id_of(account)
+        if not management_id:
+            return
+        self._runtime.replace_quota(management_id, **self._quota_seed_from_account(account))
+
+    def _refresh_runtime_cache(self) -> None:
+        try:
+            states = self._runtime.states()
+        except Exception:
+            return
+        inflight: dict[str, int] = {}
+        with self._lock:
+            self._runtime_states = states
+            for token, account in self._accounts.items():
+                management_id = self._management_id_of(account, token)
+                state = states.get(management_id)
+                inflight[token] = int(state.inflight) if state is not None else 0
+            self._image_inflight = inflight
+
+    def _ensure_runtime_coordinator(self) -> None:
+        thread = self._runtime_thread
+        if thread is not None and thread.is_alive():
+            return
+        try:
+            self._runtime.heartbeat(self._runtime_instance_id)
+            self._runtime_last_heartbeat_at = time.time()
+        except Exception:
+            pass
+        worker = Thread(
+            target=self._runtime_coordinator_loop,
+            name="image-runtime-coordinator",
+            daemon=True,
+        )
+        self._runtime_thread = worker
+        worker.start()
+
+    def shutdown_image_runtime(self) -> None:
+        self._runtime_stop_event.set()
+        thread = self._runtime_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=1)
+        try:
+            self._runtime.release_instance(self._runtime_instance_id)
+        except Exception:
+            pass
+
+    def _runtime_coordinator_loop(self) -> None:
+        while not self._runtime_stop_event.wait(0.25):
+            try:
+                now = time.time()
+                if now - self._runtime_last_heartbeat_at >= HEARTBEAT_INTERVAL_SECONDS:
+                    self._runtime.heartbeat(self._runtime_instance_id)
+                    self._runtime_last_heartbeat_at = now
+                self._refresh_accounts_snapshot_if_revision_changed()
+                self._refresh_runtime_cache()
+                with self._image_slot_condition:
+                    self._image_slot_condition.notify_all()
+            except Exception:
+                continue
+
+    def _runtime_state_for_account(self, account: dict) -> Any:
+        management_id = self._management_id_of(account)
+        return self._runtime_states.get(management_id)
+
+    def _overlay_runtime_projection(self, account: dict) -> dict:
+        token = str(account.get("access_token") or "")
+        state = self._runtime_state_for_account(account)
+        account["image_inflight"] = (
+            int(state.inflight) if state is not None else int(self._image_inflight.get(token, 0))
+        )
+        if state is None:
+            return account
+        account["image_generated_count"] = int(state.generated_count)
+        if state.quota_unlimited:
+            account["image_quota_unknown"] = True
+        elif not state.quota_unknown and state.quota_remaining is not None:
+            account["quota"] = int(state.quota_remaining)
+            account["image_quota_unknown"] = False
+            if state.restore_at:
+                account["restore_at"] = state.restore_at
+        return account
+
+    def _account_has_image_quota_capacity(self, account: dict) -> bool:
+        state = self._runtime_state_for_account(account)
+        unlimited = self._is_unlimited_image_quota_account(account)
+        if state is None:
+            if bool(account.get("image_quota_unknown")) or unlimited:
+                return True
+            remaining = max(0, int(account.get("quota") or 0))
+            inflight = int(self._image_inflight.get(str(account.get("access_token") or ""), 0))
+            return remaining > inflight
+        if state.quota_unknown or state.quota_unlimited or unlimited:
+            return True
+        remaining = 0 if state.quota_remaining is None else int(state.quota_remaining)
+        return remaining > int(state.inflight)
+
+    def _refresh_accounts_snapshot_if_revision_changed(self) -> bool:
+        try:
+            current_revision = self.storage.accounts_revision()
+        except Exception:
+            return self._refresh_accounts_snapshot_if_stale()
+        with self._lock:
+            if current_revision == self._accounts_revision:
+                self._account_snapshot_checked_at = time.monotonic()
+                return False
+            self._account_snapshot_checked_at = 0.0
+        return self._refresh_accounts_snapshot_if_stale(wait_for_refresh=True)
+
     def _account_snapshot_ttl_seconds(self) -> float:
         ttl = max(0.0, float(self._ACCOUNT_SNAPSHOT_TTL_SECONDS))
         try:
@@ -421,6 +574,7 @@ class AccountService:
             self._index = self._index % len(self._accounts) if self._accounts else 0
         if snapshot_checked:
             self._account_snapshot_checked_at = time.monotonic()
+        self._seed_runtime_from_accounts(accounts)
         self._image_slot_condition.notify_all()
 
     def _refresh_accounts_snapshot_if_stale(
@@ -692,8 +846,21 @@ class AccountService:
         removed_tokens = {str(token or "").strip() for token in tokens if token}
         if not removed_tokens:
             return
+        removed_ids = [
+            self._management_id_of(self._accounts.get(token), token)
+            for token in removed_tokens
+        ]
         for token in removed_tokens:
             self._image_inflight.pop(token, None)
+            for lease_id in self._image_leases.pop(token, []):
+                try:
+                    self._runtime.release_lease(lease_id)
+                except Exception:
+                    pass
+        try:
+            self._runtime.delete_accounts([item for item in removed_ids if item])
+        except Exception:
+            pass
         self._token_aliases = {
             source: target
             for source, target in self._token_aliases.items()
@@ -845,12 +1012,10 @@ class AccountService:
     def _is_image_account_available(cls, account: dict) -> bool:
         if not cls._is_account_selectable(account, allow_limited=False):
             return False
-        if bool(account.get("image_quota_unknown")):
-            return True
-        # quota 是展示/预估值，不能作为持久调度开关。
-        # 只有远程确认后写入的“限流”状态才代表图片额度耗尽；否则 quota=0 也要允许进入预检，
-        # 避免本地扣减或额度重置不同步时把账号锁死在候选池外。
-        return account.get("status") == "正常" or int(account.get("quota") or 0) > 0
+        # Unknown or unlimited windows stay selectable until an upstream error
+        # pauses the account. Known remaining quota is enforced with the shared
+        # runtime counter during candidate filtering and slot acquisition.
+        return True
 
     @classmethod
     def _is_unlimited_image_quota_account(cls, account: dict) -> bool:
@@ -1379,6 +1544,12 @@ class AccountService:
             self._image_inflight[new_token] = (
                 int(self._image_inflight.get(new_token, 0)) + old_inflight
             )
+        moved_leases: list[str] = []
+        for source in alias_sources:
+            if source != new_token:
+                moved_leases.extend(self._image_leases.pop(source, []))
+        if moved_leases:
+            self._image_leases.setdefault(new_token, []).extend(moved_leases)
 
         with self._image_failure_refresh_lock:
             old_scopes = [
@@ -1887,6 +2058,7 @@ class AccountService:
                 plan_types,
             )
             if int(self._image_inflight.get(token, 0)) < max_concurrency
+            and self._account_has_image_quota_capacity(self._accounts.get(token) or {})
         ]
 
     def _acquire_next_candidate_token(
@@ -1897,7 +2069,12 @@ class AccountService:
             plan_types: set[str] | tuple[str, ...] | None = None,
             deadline_monotonic: float | None = None,
     ) -> str:
+        self._ensure_runtime_coordinator()
         while True:
+            self._refresh_accounts_snapshot_if_revision_changed()
+            self._refresh_runtime_cache()
+            max_concurrency = max(1, int(config.image_account_concurrency or 1))
+            candidates: list[tuple[str, str, dict[str, Any]]] = []
             with self._image_slot_condition:
                 remaining = (
                     float(deadline_monotonic) - time.monotonic()
@@ -1935,18 +2112,53 @@ class AccountService:
                     source_type,
                     plan_types,
                 )
-                if tokens:
-                    # Always start from the first idle candidate in pool order.
-                    access_token = tokens[0]
-                    self._image_inflight[access_token] = int(self._image_inflight.get(access_token, 0)) + 1
-                    return access_token
-                self._image_slot_condition.wait(
-                    timeout=min(1.0, remaining) if remaining is not None else 1.0
+                candidates = [
+                    (
+                        access_token,
+                        self._management_id_of(self._accounts.get(access_token) or {}, access_token),
+                        self._quota_seed_from_account(self._accounts.get(access_token) or {}),
+                    )
+                    for access_token in tokens
+                ]
+                if not candidates:
+                    self._image_slot_condition.wait(
+                        timeout=min(1.0, remaining) if remaining is not None else 1.0
+                    )
+                    continue
+            for access_token, management_id, seed in candidates:
+                lease_id = self._runtime.try_acquire(
+                    management_id,
+                    self._runtime_instance_id,
+                    concurrency_limit=max_concurrency,
+                    **seed,
                 )
-            # The wait can outlive the account snapshot TTL. Refresh outside the
-            # account lock before considering another candidate so a remote delete
-            # or disable cannot be leased from the stale in-memory view.
-            self._refresh_accounts_snapshot_if_stale(wait_for_refresh=True)
+                if not lease_id:
+                    continue
+                with self._image_slot_condition:
+                    current = self._accounts.get(access_token)
+                    if current is None or not self._is_image_account_available(current):
+                        self._runtime.release_lease(lease_id)
+                        continue
+                    self._image_leases.setdefault(access_token, []).append(lease_id)
+                    self._image_inflight[access_token] = int(
+                        self._image_inflight.get(access_token, 0)
+                    ) + 1
+                    return access_token
+            self._refresh_runtime_cache()
+            with self._image_slot_condition:
+                remaining = (
+                    float(deadline_monotonic) - time.monotonic()
+                    if deadline_monotonic is not None
+                    else None
+                )
+                if remaining is not None and remaining <= 0:
+                    raise ImageAccountSelectionError(
+                        "deadline_exceeded",
+                        "image request deadline exceeded while waiting for an account slot",
+                    )
+                self._image_slot_condition.wait(
+                    timeout=min(0.25, remaining) if remaining is not None else 0.25
+                )
 
     def _no_ready_candidate_error(
             self,
@@ -1957,13 +2169,8 @@ class AccountService:
     ) -> "ImageAccountSelectionError":
         """没有任何 ready 候选时区分两种成因。
 
-        这是“初筛阶段”的判据：只看本地缓存状态，此时还没走远程预检，
-        不存在“预检失败”这一维度。匹配账号全部为“限流”（限流只由远程确认写入）
+        这是“初筛阶段”的判据：只看共享账号状态。匹配账号全部为“限流”
         -> 额度耗尽（429）；否则一律归为可重试的 unavailable（503）。
-
-        注意：get_available_access_token 里的 429 判据更严
-        （额外要求 not saw_unavailable_failure），因为那是“预检阶段”，
-        会有上游波动等可重试失败混入，不能仅凭限流就下终结性结论。
         """
         excluded = set(excluded_tokens or set())
         matched = 0
@@ -1994,17 +2201,28 @@ class AccountService:
     def release_image_slot(self, access_token: str) -> None:
         if not access_token:
             return
+        lease_id = ""
         with self._image_slot_condition:
             access_token = self._resolve_access_token_locked(access_token)
-            self._release_image_slot_locked(access_token)
+            lease_id = self._release_image_slot_locked(access_token)
             self._image_slot_condition.notify_all()
+        if lease_id:
+            self._runtime.release_lease(lease_id)
+            self._refresh_runtime_cache()
 
-    def _release_image_slot_locked(self, access_token: str) -> None:
+    def _release_image_slot_locked(self, access_token: str) -> str:
+        leases = self._image_leases.get(access_token) or []
+        lease_id = leases.pop() if leases else ""
+        if leases:
+            self._image_leases[access_token] = leases
+        else:
+            self._image_leases.pop(access_token, None)
         current_inflight = int(self._image_inflight.get(access_token, 0))
         if current_inflight <= 1:
             self._image_inflight.pop(access_token, None)
         else:
             self._image_inflight[access_token] = current_inflight - 1
+        return lease_id
 
     def get_available_access_token(
             self,
@@ -2014,23 +2232,20 @@ class AccountService:
             excluded_tokens: set[str] | None = None,
             deadline_monotonic: float | None = None,
     ) -> str:
-        """从候选池中获取一个可用的图片生图 token。
+        """Select one image account from the shared pool.
 
-        基于本地缓存做初筛，然后通过 fetch_remote_info 做远程验证（token 有效性、配额等）。
-        限制最大尝试次数防止 token rotation 导致无限循环。
+        Selection uses the in-memory account snapshot, shared slot leases, and
+        the shared quota window. It does not preflight upstream quota.
         """
-        self._refresh_accounts_snapshot_if_stale()
+        self._refresh_accounts_snapshot_if_revision_changed()
         if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
             raise ImageAccountSelectionError(
                 "deadline_exceeded",
                 "image request deadline exceeded before account selection",
             )
-        max_attempts = 20  # 防止无限循环
+        max_attempts = 20
         externally_excluded = set(excluded_tokens or set())
         attempted_tokens: set[str] = set()
-        # 控制流只保留两个出口，但最终是否能说“额度耗尽”必须谨慎：
-        # 只要出现过非额度类失败，就说明不能断言全部账号都耗尽，应返回可重试的 unavailable。
-        saw_remote_quota_exhausted = False
         saw_unavailable_failure = False
         for _attempt in range(max_attempts):
             try:
@@ -2052,52 +2267,36 @@ class AccountService:
                 self.release_image_slot(access_token)
                 raise ImageAccountSelectionError(
                     "deadline_exceeded",
-                    "image request deadline exceeded before remote account validation",
+                    "image request deadline exceeded before access token renewal",
                 )
             try:
-                account = self.fetch_remote_info(
+                renewed = self.ensure_access_token(
                     access_token,
-                    "get_available_access_token",
+                    event="get_available_access_token",
                     image_scope=True,
+                    raise_on_error=True,
                 )
             except Exception:
-                # 预检失败（上游波动/网络/401 等）：这个号这次不可用，换下一个。
-                # 401 已在 fetch_remote_info 内部走异常处理，这里不再二次分类。
                 saw_unavailable_failure = True
                 self.release_image_slot(access_token)
-                if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
-                    raise ImageAccountSelectionError(
-                        "deadline_exceeded",
-                        "image request deadline exceeded during remote account validation",
-                    )
                 continue
-            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
-                self.release_image_slot(access_token)
-                raise ImageAccountSelectionError(
-                    "deadline_exceeded",
-                    "image request deadline exceeded during remote account validation",
-                )
-            # fetch_remote_info 内部可能因 token rotation 导致 access_token 变化，
-            # 把新 token 也加入排除列表，防止重复尝试
-            resolved = str((account or {}).get("access_token") or "")
-            if resolved and resolved != access_token:
+            resolved = str(renewed or access_token)
+            if resolved != access_token:
                 attempted_tokens.add(resolved)
+            account = self.get_account(resolved) or self.get_account(access_token) or {}
             if (
-                    self._is_image_account_available(account or {})
-                    and self._account_matches_plan_type(account or {}, plan_type)
-                    and self._account_matches_any_plan_type(account or {}, plan_types)
-                    and self._account_matches_source_type(account or {}, source_type)
+                    self._is_image_account_available(account)
+                    and self._account_matches_plan_type(account, plan_type)
+                    and self._account_matches_any_plan_type(account, plan_types)
+                    and self._account_matches_source_type(account, source_type)
             ):
-                return str((account or {}).get("access_token") or access_token)
-            if str((account or {}).get("status") or "") == "限流":
-                saw_remote_quota_exhausted = True
-            else:
-                saw_unavailable_failure = True
+                return str(account.get("access_token") or resolved)
+            saw_unavailable_failure = True
             self.release_image_slot(access_token)
-        if saw_remote_quota_exhausted and not saw_unavailable_failure:
+        if saw_unavailable_failure:
             raise ImageAccountSelectionError(
-                "quota_exhausted",
-                f"all usable image accounts remote-confirmed quota exhausted after {len(attempted_tokens)} attempts",
+                "unavailable",
+                f"no image account available after {len(attempted_tokens)} attempts",
             )
         raise ImageAccountSelectionError(
             "unavailable",
@@ -2226,13 +2425,13 @@ class AccountService:
         management_id = str(account_id or "").strip().lower()
         if not management_id:
             return None
-        self._refresh_accounts_snapshot_if_stale()
+        self._refresh_accounts_snapshot_if_revision_changed()
+        self._refresh_runtime_cache()
         with self._lock:
             for account in self._accounts.values():
                 if str(account.get("management_id") or "").strip().lower() == management_id:
                     result = dict(account)
-                    access_token = str(result.get("access_token") or "").strip()
-                    result["image_inflight"] = int(self._image_inflight.get(access_token, 0))
+                    self._overlay_runtime_projection(result)
                     return result
         return None
 
@@ -2263,16 +2462,16 @@ class AccountService:
     def list_accounts(self) -> list[dict]:
         """返回所有账号的副本，并为每个账号附加当前图片在途数 image_inflight。
 
-        image_inflight 为内存态并发计数(账号正在生成、尚未结束的图片数)。号池空闲时
+        image_inflight 为集群共享并发计数(账号正在生成、尚未结束的图片数)。号池空闲时
         若某账号该值持续 > 0，说明其并发槽位泄漏、已被静默排除出调度，可借此在 UI 上诊断。
         """
-        self._refresh_accounts_snapshot_if_stale()
+        self._refresh_accounts_snapshot_if_revision_changed()
+        self._refresh_runtime_cache()
         with self._lock:
             result = []
             for item in self._accounts.values():
                 account = dict(item)
-                token = account.get("access_token") or ""
-                account["image_inflight"] = int(self._image_inflight.get(token, 0))
+                self._overlay_runtime_projection(account)
                 result.append(account)
             return result
 
@@ -3346,6 +3545,7 @@ class AccountService:
             persisted = self._accounts.get(access_token)
             if persisted is None:
                 return None
+            self._sync_runtime_quota_from_account(persisted)
             if not quiet:
                 log_service.add(LOG_TYPE_ACCOUNT, "更新账号",
                                 {"token": anonymize_token(access_token), "status": persisted.get("status")})
@@ -4060,71 +4260,97 @@ class AccountService:
         now = datetime.now(timezone.utc)
         should_verify_after_failure = False
         consumed_quota = success if quota_consumed is None else bool(quota_consumed)
-        with self._image_slot_condition:
-            access_token = self._resolve_access_token_locked(access_token)
-            self._release_image_slot_locked(access_token)
-            try:
-                current = self._accounts.get(access_token)
-                if current is None:
-                    return None
-                expected_generation = None
-                if expected_access_token is not None and expected_refresh_token is not None:
-                    expected_generation = (
-                        str(expected_access_token or "").strip(),
-                        str(expected_refresh_token or "").strip(),
-                        str(expected_last_token_refresh_at or "").strip(),
-                    )
-                    if (
-                        self._credential_generation(access_token, current)
-                        != expected_generation
-                    ):
+        lease_id = ""
+        management_id = ""
+        result = None
+        try:
+            with self._image_slot_condition:
+                access_token = self._resolve_access_token_locked(access_token)
+                lease_id = self._release_image_slot_locked(access_token)
+                try:
+                    current = self._accounts.get(access_token)
+                    if current is None:
                         return None
-                next_item = dict(current)
-                next_item["last_used_at"] = now.isoformat()
-                image_quota_unknown = bool(next_item.get("image_quota_unknown"))
-                if success:
-                    next_item["success"] = int(next_item.get("success") or 0) + 1
-                if consumed_quota:
-                    if not image_quota_unknown:
-                        current_quota = max(0, int(next_item.get("quota") or 0))
-                        next_item["quota"] = max(0, current_quota - 1)
-                        if current_quota <= 1:
-                            # 本地扣减到 0 只能说明“展示值需要远程刷新”，不能直接证明账号已限流。
-                            # 下一次调度会进入远程预检，由 get_user_info 的结果决定是否写入“限流”。
-                            next_item["image_quota_unknown"] = True
-                            next_item["last_quota_estimated_empty_at"] = now.isoformat()
-                    if next_item.get("status") == "限流":
-                        # 上游已经消耗图片额度，说明远程额度已恢复。
+                    management_id = self._management_id_of(current, access_token)
+                    expected_generation = None
+                    if expected_access_token is not None and expected_refresh_token is not None:
+                        expected_generation = (
+                            str(expected_access_token or "").strip(),
+                            str(expected_refresh_token or "").strip(),
+                            str(expected_last_token_refresh_at or "").strip(),
+                        )
+                        if (
+                            self._credential_generation(access_token, current)
+                            != expected_generation
+                        ):
+                            return None
+                    next_item = dict(current)
+                    next_item["last_used_at"] = now.isoformat()
+                    if success:
+                        next_item["success"] = int(next_item.get("success") or 0) + 1
+                    if consumed_quota and next_item.get("status") == "限流":
+                        # Upstream accepted another image, so the shared window recovered.
                         next_item["status"] = "正常"
                         next_item["image_quota_unknown"] = True
                         next_item["restore_at"] = None
-                if not success and failure is not None and failure.verify_account:
-                    next_item["fail"] = int(next_item.get("fail") or 0) + 1
-                    self._mark_remote_check_pending(
-                        next_item,
-                        "image_failure",
-                        now.isoformat(),
-                        scope="image",
+                    if not success and failure is not None and failure.verify_account:
+                        next_item["fail"] = int(next_item.get("fail") or 0) + 1
+                        self._mark_remote_check_pending(
+                            next_item,
+                            "image_failure",
+                            now.isoformat(),
+                            scope="image",
+                        )
+                        should_verify_after_failure = True
+                        if failure.code == "image_quota_exhausted":
+                            next_item["status"] = "限流"
+                            next_item["quota"] = 0
+                            next_item["image_quota_unknown"] = False
+                    account = self._normalize_account(next_item)
+                    if account is None:
+                        return None
+                    self._accounts[access_token] = account
+                    saved = self._save_accounts(
+                        expected_credential_generation=expected_generation,
                     )
-                    should_verify_after_failure = True
-                account = self._normalize_account(next_item)
-                if account is None:
-                    return None
-                self._accounts[access_token] = account
-                saved = self._save_accounts(
-                    expected_credential_generation=expected_generation,
-                )
-                if not saved:
-                    should_verify_after_failure = False
-                    return None
-                access_token = self._resolve_access_token_locked(access_token)
-                persisted = self._accounts.get(access_token)
-                if persisted is None:
-                    should_verify_after_failure = False
-                    return None
-                result = dict(persisted)
-            finally:
-                self._image_slot_condition.notify_all()
+                    if not saved:
+                        should_verify_after_failure = False
+                        return None
+                    access_token = self._resolve_access_token_locked(access_token)
+                    persisted = self._accounts.get(access_token)
+                    if persisted is None:
+                        should_verify_after_failure = False
+                        return None
+                    result = dict(persisted)
+                finally:
+                    self._image_slot_condition.notify_all()
+        finally:
+            if lease_id:
+                self._runtime.release_lease(lease_id)
+        if management_id and consumed_quota:
+            state = self._runtime.consume_quota(management_id)
+            if (
+                state is not None
+                and not state.quota_unknown
+                and not state.quota_unlimited
+                and state.quota_remaining is not None
+            ):
+                with self._lock:
+                    current = self._accounts.get(access_token)
+                    if current is not None:
+                        next_item = dict(current)
+                        next_item["quota"] = int(state.quota_remaining)
+                        next_item["image_quota_unknown"] = False
+                        if int(state.quota_remaining) <= 0:
+                            next_item["status"] = "限流"
+                        account = self._normalize_account(next_item)
+                        if account is not None:
+                            self._accounts[access_token] = account
+                            self._save_accounts()
+                            result = dict(account)
+        elif management_id and failure is not None and failure.code == "image_quota_exhausted":
+            self._runtime.mark_quota_exhausted(management_id)
+        self._refresh_runtime_cache()
         if should_verify_after_failure:
             scheduled = self._schedule_account_refresh_after_image_failure(
                 access_token,

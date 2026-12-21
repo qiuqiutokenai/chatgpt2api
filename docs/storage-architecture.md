@@ -12,6 +12,7 @@
 | 数据 | 当前所有者 | 主要持久化位置 / 适配器 |
 | --- | --- | --- |
 | 上游账号与 User Key | Account Repository | Application Database |
+| 图片并发槽与当前额度窗口 | `ImageAccountRuntimeRepository` | Application Database |
 | 系统配置与代理设置 | `ConfigStore` 的配置 Repository | Application Database |
 | 调用日志 | `LogService` 的 Call Record Repository | Application Database |
 | 概览指标 | `DashboardMetricsService` 的 Dashboard Metric Projection | Application Database 中的状态、小时和模型小时三张表，保留 30 天 |
@@ -40,6 +41,8 @@ AT 原文完整存储，不设置应用层字符数上限。Account Repository �
 ## 访问与并发规则
 
 - 账号写入必须通过账号服务和 Account Repository。
+- 图片并发槽、已知剩余额度和实例心跳由 `ImageAccountRuntimeRepository` 写入 Application Database；各实例的内存计数只是投影。
+- 多实例部署必须共用同一个 PostgreSQL `DATABASE_URL`。SQLite 只适合单进程。
 - 日志分页、筛选、删除和保留策略通过 Call Record Repository 执行。
 - Dashboard 正常同步只读取状态序号之后新增的 Call Record，并原子累加受影响的小时行；用户在日志页删除记录和自动保留清理不会旋转 Call Record 游标，因此不收缩已经形成的 30 天投影；账号卡片、当前并发和运行环境不建立 Dashboard 持久化副本。
 - 所有领域 Repository 共享一个进程级 Engine，但不共享可变业务状态。

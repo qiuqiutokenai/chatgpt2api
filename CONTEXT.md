@@ -18,6 +18,13 @@ _Avoid_: User Key, frontend-derived token state, login retention setting
 The set of upstream accounts eligible for selection under the current model, status, quota, and policy filters.
 _Avoid_: User pool
 
+**Image Account Runtime**:
+The cluster-shared occupancy and quota-window state for image generation. Slot
+leases and remaining known quota live in the Application Database so every
+instance observes the same capacity. Unknown or unlimited windows stay
+selectable until an upstream error pauses the account.
+_Avoid_: Process-local inflight counters, lifetime success totals
+
 **Upstream Account Memory Snapshot**:
 The last confirmed upstream `m3m` setting and its confirmation time. Its
 `enabled`, `disabled`, or `unknown` state is independent of the latest memory
@@ -126,6 +133,7 @@ _Avoid_: A global repository for settings, logs, images, and task state
 - A **User Key** grants one or more **Capabilities** and owns its submitted **Image Tasks** and **Editable File Tasks**.
 - An **Upstream Account** owns one set of **Upstream Credentials**; the Refresh Token renews the Access Token, while account and quota synchronization is a separate operation.
 - **Account Processing Concurrency** limits remote maintenance per active **Upstream Account** and reserves one slot for each complete local atomic account batch; it does not limit Image Task execution slots.
+- **Image Account Runtime** owns cluster-wide image slot leases and the current known quota window for each **Upstream Account**.
 - An **Image Task** produces zero or more **Image Assets** and exposes one terminal result.
 - An **Editable File Task** publishes one primary **Editable File Asset** and one ZIP **Editable File Asset** when it succeeds; asset reads do not depend on retaining the task record.
 - An image call contains one or more **Image Attempts**; an **Account Switch** links consecutive attempts but is not itself a terminal result.

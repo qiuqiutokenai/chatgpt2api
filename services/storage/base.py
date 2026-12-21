@@ -85,6 +85,10 @@ class StorageBackend(ABC):
         """Compatibility view for callers that do not use revisions yet."""
         return self.load_accounts_snapshot().items
 
+    def accounts_revision(self) -> str:
+        """Return the current account collection revision without loading items."""
+        return self.load_accounts_snapshot().revision
+
     @abstractmethod
     def replace_accounts(
         self,
