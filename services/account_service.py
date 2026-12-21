@@ -1936,8 +1936,8 @@ class AccountService:
                     plan_types,
                 )
                 if tokens:
-                    access_token = tokens[self._index % len(tokens)]
-                    self._index += 1
+                    # Always start from the first idle candidate in pool order.
+                    access_token = tokens[0]
                     self._image_inflight[access_token] = int(self._image_inflight.get(access_token, 0)) + 1
                     return access_token
                 self._image_slot_condition.wait(
